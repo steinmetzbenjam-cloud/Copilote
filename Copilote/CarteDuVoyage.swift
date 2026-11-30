@@ -42,6 +42,11 @@ struct CarteDuVoyage: View {
     #if os(iOS)
     /// iPhone, iPad : le point d'intérêt sélectionné par Plans lui-même.
     @State private var pointSelectionne: MapFeature?
+    #else
+    /// Mac : augmente à l'entrée et à la sortie du plein écran, pour recréer la carte (voir `recreerLaCarte`).
+    @State private var generationCarte = 0
+    /// Mac : la vue de la carte à la fin du dernier mouvement, rétablie quand la carte est recréée.
+    @State private var derniereCamera: MapCamera?
     #endif
 
     /// Une couleur par jour, modernes et bien distinctes : indigo, corail, émeraude, ambre, violet, cyan, rose, ardoise.
@@ -93,6 +98,14 @@ struct CarteDuVoyage: View {
         var traces: Int
         /// Sous-étapes localisées de l'étape ouverte : le cadre les englobe.
         var sousEtapes: Int
+
+        /// Même cadrage demandé, à la taille de la carte près.
+        func memeContenu(que autre: Signature) -> Bool {
+            var a = self, b = autre
+            a.largeur = 0; a.hauteur = 0; a.marge = 0
+            b.largeur = 0; b.hauteur = 0; b.marge = 0
+            return a == b
+        }
     }
 
     private func estEtapeFocus(_ etape: Etape) -> Bool { etapeFocus === etape }
@@ -273,6 +286,8 @@ struct CarteDuVoyage: View {
                         MapCompass()
                         MapScaleView()
                     }
+                    // Pas de voile flou sous la barre du haut et le sélecteur de vues : la carte reste nette jusqu'en haut.
+                    .sansEffetDeBord()
                     // Le choix du fond de carte, en haut à gauche de la partie visible de la carte.
                     .overlay(alignment: .topLeading) {
                         VStack(spacing: 10) {
@@ -283,7 +298,16 @@ struct CarteDuVoyage: View {
                         .padding(.leading, margeGauche)
                         .padding(12)
                     }
-                    .onMapCameraChange(frequency: .onEnd) { regionVisible = $0.region }
+                    .onMapCameraChange(frequency: .onEnd) { contexte in
+                        regionVisible = contexte.region
+                        #if os(macOS)
+                        derniereCamera = contexte.camera
+                        #endif
+                    }
+                    #if os(macOS)
+                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in recreerLaCarte() }
+                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in recreerLaCarte() }
+                    #endif
                     .task(id: CleStations(fond: fond, region: regionVisible)) {
                         await chercherStations()
                     }
@@ -316,6 +340,12 @@ struct CarteDuVoyage: View {
                     .task(id: signature(geo.size)) {
                         let nouvelle = signature(geo.size)
                         if nouvelle.fige { return }
+                        // Seule la taille a changé (fenêtre qu'on redimensionne) : on recadre une fois la taille stable,
+                        // et non à chaque pas du redimensionnement, ce qui le rendait très lent.
+                        if let avant = dernierCadrage, avant.memeContenu(que: nouvelle) {
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard !Task.isCancelled else { return }
+                        }
                         defer { dernierCadrage = nouvelle }
                         // Détail d'une étape refermé, sur le même jour : la carte garde le zoom où elle est.
                         if let avant = dernierCadrage, avant.etape != nil, nouvelle.etape == nil, avant.jour == nouvelle.jour { return }
@@ -333,6 +363,7 @@ struct CarteDuVoyage: View {
         #else
         // Sur Mac, Plans ne laisse pas choisir ses points d'intérêt : on cherche le plus proche de l'endroit cliqué.
         Map(position: $position) { contenu(ecarts) }
+            .id(generationCarte)
             .onTapGesture { point in
                 guard onLieu != nil, let c = proxy.convert(point, from: .local) else { return }
                 let voisin = proxy.convert(CGPoint(x: point.x + 24, y: point.y), from: .local)
@@ -342,6 +373,16 @@ struct CarteDuVoyage: View {
             }
         #endif
     }
+
+    #if os(macOS)
+    /// En passant en plein écran (ou en en sortant), Plans garde l'image de la carte prise avant le changement de taille,
+    /// agrandie et floue, sans plus la redessiner : on recrée la carte, sur la même vue.
+    private func recreerLaCarte() {
+        // Carte déplacée à la main : on la reprend là où elle était. Sinon, elle garde le cadrage calculé.
+        if position.positionedByUser, let camera = derniereCamera { position = .camera(camera) }
+        generationCarte += 1
+    }
+    #endif
 
     /// `ecarts` : décalage à l'écran des repères qui se chevauchent (voir `ecartsDesReperes`).
     @MapContentBuilder private func contenu(_ ecarts: [String: CGSize]) -> some MapContent {
@@ -900,5 +941,17 @@ struct CarteDuVoyage: View {
         let b = MKMapPoint(CLLocationCoordinate2D(latitude: region.center.latitude - region.span.latitudeDelta / 2,
                                                   longitude: region.center.longitude + region.span.longitudeDelta / 2))
         return MKMapRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    }
+}
+
+extension View {
+    /// Retire l'effet de bord (macOS 26, iOS 26) : le flou que le système pose sous les barres sur ce qui défile dessous.
+    /// Sur la carte, il voilait le haut, et au lancement de l'app il recouvrait parfois toute la carte.
+    @ViewBuilder func sansEffetDeBord() -> some View {
+        if #available(macOS 26, iOS 26, *) {
+            scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            self
+        }
     }
 }
