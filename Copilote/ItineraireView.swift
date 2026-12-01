@@ -103,6 +103,8 @@ struct ItineraireView: View {
                         .overlay { cadreEtape.padding(12) }
                         // La poignée, sur le bord droit du panneau : on la tire pour élargir la liste ou la carte.
                         .overlay(alignment: .trailing) { poigneeVerticale(largeurEcran: geo.size.width).offset(x: 9) }
+                        // Parcours de la journée joué : le panneau s'efface vers la gauche, la carte prend tout l'écran.
+                        .offset(x: parcoursJoue == nil ? 0 : -(largeurPanneau + 40))
                     // Les notes du jour : un post-it à droite de sa carte.
                     if let jour = notesOuvertes, let numero = voyage.jours.firstIndex(where: { cal.isDate($0, inSameDayAs: jour) }) {
                         cadreNotes(jour, numero: numero + 1)
@@ -148,6 +150,8 @@ struct ItineraireView: View {
                         .clipShape(arrondi)
                         .shadow(color: .black.opacity(0.12), radius: 6, y: -2)
                         .overlay { cadreEtape.padding(8).padding(.top, etapePleinEcran ? -hauteurCarte : 0) }
+                        // Parcours de la journée joué : les jours descendent hors de l'écran, la carte prend toute la place.
+                        .offset(y: parcoursJoue == nil ? 0 : geo.size.height)
                         .zIndex(1)
                 }
                 #if os(iOS)
@@ -168,6 +172,17 @@ struct ItineraireView: View {
                             .ignoresSafeArea(.keyboard)
                     }
                 }
+            }
+        }
+        .accessibilityHidden(parcoursJoue != nil)
+        // Le parcours de la journée se joue ici même, sur une carte qui prend tout l'écran.
+        .overlay {
+            if let choisi = parcoursJoue {
+                ParcoursJourView(voyage: voyage, jour: choisi.jour, numero: choisi.numero) {
+                    withAnimation(.easeInOut(duration: 0.4)) { parcoursJoue = nil }
+                }
+                .id(choisi.id)
+                .transition(.opacity)
             }
         }
         .coordinateSpace(.named(Self.espace))
@@ -219,11 +234,6 @@ struct ItineraireView: View {
         .sheet(item: $transportDeNuitEnEdition) { TransportEditView(depart: $0.depart, arrivee: $0.arrivee) }
         .sheet(item: $nuitEnAjout, onDismiss: { nettoyer(sauf: etapeEnEdition) }) { NuitAjoutView(voyage: voyage, nuit: $0) }
         .sheet(item: $extremiteEnEdition) { FicheExtremite(voyage: voyage, extremite: $0) }
-        #if os(iOS)
-        .fullScreenCover(item: $parcoursJoue) { ParcoursJourView(voyage: voyage, jour: $0.jour, numero: $0.numero) }
-        #else
-        .sheet(item: $parcoursJoue) { ParcoursJourView(voyage: voyage, jour: $0.jour, numero: $0.numero) }
-        #endif
         .sheet(item: $jourEnEdition, onDismiss: nettoyerJours) { infos in
             JourEditView(jour: infos, voyage: voyage, numero: (voyage.jours.firstIndex { cal.isDate($0, inSameDayAs: infos.date) } ?? 0) + 1)
         }
@@ -920,7 +930,9 @@ struct ItineraireView: View {
     /// Le post-it de la carte : ouvre ou ferme les notes du jour. Un appui long propose de modifier le jour ou de trier ses étapes.
     /// Lance l'animation du parcours de la journée.
     private func boutonParcours(_ jour: Date, numero: Int) -> some View {
-        Button { parcoursJoue = ParcoursJourChoisi(jour: jour, numero: numero) } label: {
+        Button {
+            withAnimation(.easeInOut(duration: 0.4)) { parcoursJoue = ParcoursJourChoisi(jour: jour, numero: numero) }
+        } label: {
             Image(systemName: "play.fill")
                 .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
                 .frame(width: 26, height: 26)

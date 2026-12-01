@@ -4,7 +4,7 @@ import CoreLocation
 
 // MARK: - Soleil
 
-/// Position du soleil (algorithme de la NOAA, à une minute près) : hauteur au-dessus de l'horizon, lever et coucher.
+/// Position du soleil (algorithme de la NOAA, à une minute près) : sa hauteur au-dessus de l'horizon.
 enum Soleil {
     private static func rad(_ d: Double) -> Double { d * .pi / 180 }
     private static func deg(_ r: Double) -> Double { r * 180 / .pi }
@@ -42,30 +42,6 @@ enum Soleil {
         let lat = rad(c.latitude)
         let cosZ = sin(lat) * sin(declinaison) + cos(lat) * cos(declinaison) * cos(angle)
         return 90 - deg(acos(min(max(cosZ, -1), 1)))
-    }
-
-    /// Lever et coucher du soleil, ce jour-là (date du calendrier de l'app) dans le fuseau `zone`.
-    /// Nil pendant la nuit polaire ou le jour polaire.
-    static func leverCoucher(jour: Date, _ c: CLLocationCoordinate2D, zone: TimeZone) -> (lever: Date, coucher: Date)? {
-        let midi = ParcoursJour.instant(jour, 12 * 60, zone: zone)
-        func evenement(_ signe: Double) -> Date? {
-            var instant = midi
-            // Deux passes : la position du soleil est recalculée à l'heure trouvée.
-            for _ in 0..<2 {
-                let (declinaison, equation) = elements(instant)
-                let lat = rad(c.latitude)
-                let cosH = cos(rad(90.833)) / (cos(lat) * cos(declinaison)) - tan(lat) * tan(declinaison)
-                guard cosH >= -1, cosH <= 1 else { return nil }
-                let h = deg(acos(cosH))
-                var ecart = 720 - 4 * c.longitude - equation - minutesUTC(midi)
-                while ecart > 720 { ecart -= 1440 }
-                while ecart < -720 { ecart += 1440 }
-                instant = midi.addingTimeInterval((ecart + signe * 4 * h) * 60)
-            }
-            return instant
-        }
-        guard let lever = evenement(-1), let coucher = evenement(1) else { return nil }
-        return (lever, coucher)
     }
 
     /// Couleurs du ciel (haut, bas) selon la hauteur du soleil, de la nuit au plein jour en passant par l'aube.
@@ -629,13 +605,20 @@ struct ParcoursJourChoisi: Identifiable {
     var id: Date { jour }
 }
 
-/// « Jouer la journée » : une icône parcourt les étapes dans l'ordre et à l'heure prévus, sous un ciel qui suit le soleil et la météo.
+/// « Jouer la journée » : une icône parcourt les étapes dans l'ordre et à l'heure prévus.
+/// Joué sur l'écran Itinéraire lui-même : la carte prend toute la place et suit la lumière du jour (couchant, crépuscule, nuit),
+/// le bandeau du haut montre le ciel et le temps de l'heure, et les photos de l'étape se posent sur les côtés, hors du tracé :
+/// plusieurs à la fois quand la place le permet.
 struct ParcoursJourView: View {
     let voyage: Voyage
     let jour: Date
     let numero: Int
-    @Environment(\.dismiss) private var dismiss
+    /// Referme le parcours et rend l'écran Itinéraire.
+    let fermer: () -> Void
+    @Environment(\.colorScheme) private var aspectSysteme
     @State private var parcours: ParcoursJour?
+    /// Augmente à chaque nouveau calcul du parcours : la carte ne se redessine que si quelque chose y change.
+    @State private var versionParcours = 0
     @State private var pret = false
     @State private var temps: Double = 0
     @State private var lecture = false
@@ -653,6 +636,11 @@ struct ParcoursJourView: View {
     @State private var tailleCarte: CGSize = .zero
     /// Le mouvement de caméra en cours (zoom, dézoom, déplacement), animé image par image.
     @State private var mouvement: MouvementCamera?
+    /// L'arrivée sur une étape cadrée de près : la caméra s'y rend pendant la fin du trajet, et l'icône s'y pose
+    /// au moment où le cadrage s'achève.
+    @State private var approche: Approche?
+    /// Le cadrage déjà atteint par la dernière approche : rien à refaire à l'arrivée.
+    @State private var approcheFaite: String?
     /// L'image précédente de l'horloge : l'icône et la caméra avancent du temps réellement écoulé.
     @State private var dernierTic: Date?
     /// Avant la lecture : itinéraires, météo, photos et fonds de carte se chargent, pour que tout soit prêt.
@@ -661,73 +649,76 @@ struct ParcoursJourView: View {
     @State private var imagesPretes: [String: CGImage] = [:]
     /// Un itinéraire arrivé en pleine lecture et qui change le trajet en cours : appliqué au trajet suivant.
     @State private var parcoursEnAttente: ParcoursJour?
-    /// Les coins où sont posées les photos de l'étape : choisis quand elles apparaissent, puis gardés
-    /// (sauf si l'icône ou le tracé viennent les recouvrir et qu'un autre coin est libre).
-    @State private var coinsPhotos = CoinsPhotos()
+    /// Le côté où sont posées les photos de l'étape : choisi quand elles apparaissent, gardé tant qu'il reste dégagé.
+    @State private var placePhotos: PlacePhotos?
+    /// Pour chaque lieu (étape ou sous-étape), le temps de lecture (secondes, vitesse comprise) passé à montrer ses photos :
+    /// elles défilent à ce rythme, et la lecture attend sur place qu'on les ait toutes vues.
+    @State private var photosVues: [String: Double] = [:]
+    /// Temps passé sur chaque photo d'un lieu, à vitesse ×1 (secondes).
+    private let dureePhoto: Double = 1.5
+    /// Ce qui flotte sur la carte : en haut (jour, météo, nom de l'étape) et en bas (commandes). Leur hauteur laisse libre
+    /// le cadrage de la carte ; leurs bords (à l'écran) bornent la place des photos.
+    @State private var hauteurHaut: CGFloat = 0
+    @State private var hauteurBas: CGFloat = 0
+    @State private var basDuHaut: CGFloat = 0
+    @State private var hautDuBas: CGFloat = 0
+    /// Hauteur du nom de l'étape, fixe pour que le cadrage ne bouge pas quand il change.
+    private let hauteurTitre: CGFloat = 64
     /// Durée d'un zoom, d'un dézoom ou d'un déplacement de la carte (secondes), à vitesse ×1.
     private let dureeZoom: Double = 1.5
     /// Vitesse maximale de l'icône à l'écran (points par seconde), à vitesse ×1.
     private let vitesseMax: Double = 70
+    /// Durée maximale d'un transport (secondes, à vitesse ×1), sans compter le temps passé à regarder des photos.
+    private let dureeMaxTrajet: Double = 5
+    /// Durée minimale d'un transport (secondes, à vitesse ×1), pour qu'on voie l'icône se déplacer même sur un court trajet.
+    private let dureeMinTrajet: Double = 1.5
+    /// Le transport en cours et le temps réel déjà passé dessus (hors photos à regarder).
+    @State private var suiviTrajet: SuiviTrajet?
 
     private var couleur: Color { CarteDuVoyage.couleur(du: numero - 1) }
     private var zone: TimeZone { voyage.fuseau(du: jour) }
+    /// Grand écran (iPad, Mac) : le nom de l'étape tient entre le jour et la météo, sur la même ligne.
+    private var large: Bool { tailleCarte.width >= 760 }
 
     var body: some View {
-        VStack(spacing: 0) {
-            entete
+        let ciel = parcours.map { etatCiel($0) }
+        // La nuit tombe peu à peu : la carte se teinte d'or puis de rose au coucher, bleuit au crépuscule et ne passe
+        // en sombre qu'à la fin du crépuscule (soleil à 6° sous l'horizon), quand elle est déjà presque noire.
+        // Le matin, la même chose à l'envers.
+        let nuit = (ciel?.hauteur ?? 10) < -6
+        ZStack {
             if let parcours {
-                let meteoIci = meteoActuelle(parcours)
-                let ciel = etatCiel(parcours, meteo: meteoIci)
-                // La carte est posée dans un cadre qui a la couleur du ciel et le temps qu'il fait.
-                VStack(spacing: 16) {
-                    CielDuParcours(parcours: parcours, temps: temps, jour: jour, zone: zone, meteo: meteoIci, ciel: ciel)
-                        .frame(height: 92)
-                        .allowsHitTesting(false)
-                    carte(parcours)
-                        .overlay(alignment: .bottom) {
-                            if preparation {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Préparation du parcours…").font(.subheadline.weight(.semibold))
-                                }
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(.regularMaterial, in: Capsule())
-                                .padding(.bottom, 40)
-                                .transition(.opacity)
-                            }
-                        }
-                        .animation(.easeInOut(duration: 0.3), value: preparation)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(.white.opacity(0.6), lineWidth: 1.5))
-                        .shadow(color: .black.opacity(0.25), radius: 5, y: 2)
-                }
-                .padding(24)
-                .background {
-                    CadreMeteo(etat: ciel, jour: jour)
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .allowsHitTesting(false)
-                }
-                .padding(.horizontal, 6)
-                commandes(parcours)
-                    .padding(.bottom, 8)
-            } else if pret {
-                ContentUnavailableView("Rien à parcourir", systemImage: "map",
-                                       description: Text("Aucune étape ni aucun hébergement de ce jour n'a de lieu sur la carte."))
-                    .frame(maxHeight: .infinity)
+                // La carte prend tout l'écran ; ses cadrages laissent libres le haut et le bas, où flottent la météo et les commandes.
+                carte(parcours, nuit: nuit, hauteurSoleil: ciel?.hauteur ?? 90)
             } else {
-                ProgressView().frame(maxHeight: .infinity)
+                Color.fondParcours
+                if pret {
+                    ContentUnavailableView("Rien à parcourir", systemImage: "map",
+                                           description: Text("Aucune étape ni aucun hébergement de ce jour n'a de lieu sur la carte."))
+                } else {
+                    ProgressView()
+                }
             }
         }
-        .background(Color.fondParcours)
-        #if os(macOS)
-        .frame(minWidth: 720, idealWidth: 900, minHeight: 720, idealHeight: 860)
-        #endif
+        .overlay(alignment: .top) {
+            haut(ciel)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { hauteurHaut = $0.height; basDuHaut = $0.maxY }
+        }
+        .overlay(alignment: .bottom) {
+            if let parcours {
+                bas(parcours)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { hauteurBas = $0.height; hautDuBas = $0.minY }
+            }
+        }
+        .environment(\.colorScheme, nuit ? .dark : aspectSysteme)
+        .animation(.easeInOut(duration: 0.8), value: nuit)
         .background { horloge }
         .task { await preparer() }
         .onChange(of: lecture) { _, enLecture in
             dernierTic = nil
-            if enLecture, let p = parcours, temps >= p.fin - 0.5 { temps = p.debut }
-            if !enLecture, let attente = parcoursEnAttente { parcours = attente; parcoursEnAttente = nil }
+            approche = nil
+            if enLecture, let p = parcours, temps >= p.fin - 0.5 { temps = p.debut; photosVues = [:] }
+            if !enLecture, let attente = parcoursEnAttente { remplacer(par: attente) }
         }
         .onChange(of: itineraires.trajets.count) {
             // Un itinéraire est arrivé : le tracé suit désormais la route (en pleine lecture, sans toucher au trajet en cours).
@@ -735,135 +726,317 @@ struct ParcoursJourView: View {
             if lecture, let actuel = parcours, !ParcoursJour.memeTrace(actuel, p, a: temps) {
                 parcoursEnAttente = p
             } else {
-                parcours = p
-                parcoursEnAttente = nil
+                remplacer(par: p)
             }
         }
         .onChange(of: cleCamera) { _, cle in cadrer(cle) }
         .onDisappear { mouvement = nil; lecture = false }
     }
 
-    private var entete: some View {
-        HStack(spacing: 12) {
-            Button { dismiss() } label: {
+    private func remplacer(par p: ParcoursJour) {
+        approche = nil
+        parcours = p
+        parcoursEnAttente = nil
+        versionParcours += 1
+    }
+
+    /// En haut de la carte : le bouton pour refermer et le jour à gauche, la météo à droite, et le nom de l'étape
+    /// (entre les deux sur grand écran, dessous sur iPhone).
+    private func haut(_ ciel: EtatCiel?) -> some View {
+        let ligne = HStack(alignment: .top, spacing: 10) {
+            Button { fermer() } label: {
                 Image(systemName: "xmark").font(.body.bold())
-                    .frame(width: 34, height: 34)
-                    .background(.quaternary, in: Circle())
+                    .frame(width: 38, height: 38)
+                    .background(.regularMaterial, in: Circle())
+                    .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Fermer")
-            VStack(alignment: .leading, spacing: 1) {
-                Text("JOUR \(numero)").font(.caption.bold()).foregroundStyle(couleur)
-                Text(jour.formatted(.dateTime.weekday(.wide).day().month(.wide))).font(.headline)
+            .help("Revenir à l'itinéraire")
+            .accessibilityLabel("Fermer le parcours")
+            VStack(alignment: .leading, spacing: 0) {
+                Text("JOUR \(numero)").font(.caption.bold()).foregroundStyle(couleur.eclaircie(0.45))
+                Text(jour.formatted(.dateTime.weekday(.wide).day().month(.wide))).font(.subheadline.weight(.semibold))
             }
-            Spacer()
+            .padding(.top, 1)
+            .allowsHitTesting(false)
+            Spacer(minLength: 0)
+            if let ciel { meteoDuBandeau(ciel).allowsHitTesting(false) }
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        return Group {
+            if large {
+                ligne.overlay(alignment: .top) {
+                    titre.frame(maxWidth: max(tailleCarte.width - 2 * 270, 200))
+                }
+            } else {
+                VStack(spacing: 2) { ligne; titre }
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 6)
+        // Comme sur les cartes des jours : le contenu en clair, avec une ombre légère, sur le ciel de l'heure.
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+        .background {
+            ZStack {
+                if let ciel {
+                    CielBandeau(jour: jour, code: ciel.code)
+                        .equatable()
+                        .id(ciel.code ?? -1)
+                        .transition(.opacity)
+                    // Le soleil baisse : le ciel prend les couleurs de l'aube ou du couchant, puis celles de la nuit.
+                    LinearGradient(colors: [ciel.haut, ciel.bas], startPoint: .top, endPoint: .bottom)
+                        .opacity(min(max((8 - ciel.hauteur) / 12, 0), 1) * 0.9)
+                    Etoiles().opacity(min(max((-4 - ciel.hauteur) / 8, 0), 1))
+                } else {
+                    Rectangle().fill(.regularMaterial)
+                }
+            }
+            .animation(.easeInOut(duration: 1.2), value: ciel?.code)
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 26, bottomTrailingRadius: 26, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+            .ignoresSafeArea(edges: .top)
+        }
+    }
+
+    /// À droite du bandeau : le temps qu'il fait à l'heure de la lecture (symbole, température, ciel).
+    private func meteoDuBandeau(_ ciel: EtatCiel) -> some View {
+        HStack(spacing: 8) {
+            if let code = ciel.code {
+                Image(systemName: Self.symboleCiel(code, nuit: ciel.hauteur < -0.833))
+                    .symbolRenderingMode(.multicolor)
+                    .font(large ? .largeTitle : .title)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            VStack(alignment: .trailing, spacing: 0) {
+                if let t = ciel.temperature {
+                    Text("\(Int(t.rounded()))°").font((large ? Font.title : .title2).bold()).monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                if let libelle = ciel.libelle {
+                    Text(libelle).font(.caption.weight(.semibold)).lineLimit(1)
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.4), value: ciel.code)
+        .animation(.easeInOut(duration: 0.4), value: ciel.temperature.map { Int($0.rounded()) })
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Le symbole du temps (code WMO) ; la nuit, la lune remplace le soleil.
+    static func symboleCiel(_ code: Int, nuit: Bool) -> String {
+        switch code {
+        case 0: nuit ? "moon.stars.fill" : "sun.max.fill"
+        case 1, 2: nuit ? "cloud.moon.fill" : "cloud.sun.fill"
+        case 3: "cloud.fill"
+        case 45, 48: "cloud.fog.fill"
+        case 51...57: "cloud.drizzle.fill"
+        case 61...67: "cloud.rain.fill"
+        case 80...82: nuit ? "cloud.moon.rain.fill" : "cloud.sun.rain.fill"
+        case 71...77, 85, 86: "cloud.snow.fill"
+        case 95...99: "cloud.bolt.rain.fill"
+        default: "cloud.fill"
+        }
+    }
+
+    /// Le nom de l'étape (et de la sous-étape), qui se précise en apparaissant.
+    @ViewBuilder private var titre: some View {
+        if let parcours {
+            let cle = cleTitre(parcours)
+            ZStack {
+                titreEtape(parcours)
+                    .id(cle)
+                    .transition(.asymmetric(insertion: .modifier(active: Apparition(part: 1, echelle: 1.25), identity: Apparition(part: 0, echelle: 1)),
+                                            removal: .modifier(active: Apparition(part: 1, echelle: 0.85), identity: Apparition(part: 0, echelle: 1))))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: hauteurTitre)
+            .animation(.easeOut(duration: 0.45), value: cle)
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// En bas de la carte : les commandes de lecture (et, au-dessus, la préparation du parcours, sans changer leur hauteur).
+    private func bas(_ p: ParcoursJour) -> some View {
+        commandes(p)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+            .overlay(alignment: .top) {
+                if preparation {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Préparation du parcours…").font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .fixedSize()
+                    // Posée au-dessus des commandes : son bas sur leur haut, un peu plus haut.
+                    .frame(height: 0, alignment: .bottom)
+                    .offset(y: -12)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeInOut(duration: 0.3), value: preparation)
+            .frame(maxWidth: 760)
+            .padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     // MARK: Carte
 
-    private func carte(_ p: ParcoursJour) -> some View {
+    /// La teinte posée sur la carte (en produit : blanc ne change rien) selon la hauteur du soleil : rien en plein jour,
+    /// l'or de fin d'après-midi, le rose du couchant, le violet puis le bleu du crépuscule. Sous -6°, la carte est sombre
+    /// et la teinte, d'un bleu léger, s'accorde avec elle pour que le passage ne se voie presque pas.
+    static func voileCarte(hauteurSoleil h: Double) -> Color {
+        typealias RVB = (Double, Double, Double)
+        let reperes: [(Double, RVB)] = h >= -6
+            ? [(-6, (0.16, 0.19, 0.36)), (-3, (0.48, 0.44, 0.68)), (0, (0.97, 0.70, 0.60)), (4, (1.0, 0.92, 0.80)), (10, (1, 1, 1))]
+            : [(-12, (0.66, 0.72, 0.95)), (-6, (0.80, 0.85, 1.0))]
+        if h <= reperes.first!.0 { let c = reperes.first!.1; return Color(red: c.0, green: c.1, blue: c.2) }
+        if h >= reperes.last!.0 { let c = reperes.last!.1; return Color(red: c.0, green: c.1, blue: c.2) }
+        let i = reperes.indices.dropLast().first { h >= reperes[$0].0 && h < reperes[$0 + 1].0 } ?? 0
+        let (a, b) = (reperes[i], reperes[i + 1])
+        let f = (h - a.0) / (b.0 - a.0)
+        return Color(red: a.1.0 + (b.1.0 - a.1.0) * f, green: a.1.1 + (b.1.1 - a.1.1) * f, blue: a.1.2 + (b.1.2 - a.1.2) * f)
+    }
+
+    private func carte(_ p: ParcoursJour, nuit: Bool, hauteurSoleil: Double) -> some View {
         let position = p.position(a: temps)
         let mode = p.mode(a: temps)
-        let traces = Array(p.morceaux.enumerated()).filter { $0.element.trajet && $0.element.points.count > 1 }
-        let finis = p.finis(a: temps)
         let enCours = p.traceEnCours(a: temps)
+        let actuelle = p.sousArret(a: temps)
+        let sousVisibles = p.arrets.indices.filter { p.sousEtapesVisibles(p.arrets[$0], a: temps) }
         return MapReader { proxy in
-        Map(position: $camera) {
-            ForEach(traces, id: \.offset) { _, m in
-                MapPolyline(coordinates: m.points)
-                    .stroke(couleur.opacity(0.3), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round, dash: m.mode == .avion ? [7, 6] : []))
-            }
-            ForEach(Array(p.arrets.enumerated()), id: \.element.id) { i, a in
-                if p.sousEtapesVisibles(a, a: temps) {
-                    let sousTraces = p.morceaux.filter { $0.trajetSous && $0.arret == i && $0.points.count > 1 }
-                    ForEach(Array(sousTraces.enumerated()), id: \.offset) { _, m in
-                        MapPolyline(coordinates: m.points)
-                            .stroke(couleur.opacity(0.35), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [2, 5]))
-                    }
+            // La carte elle-même ne se redessine que lorsqu'un trajet s'achève, que des sous-étapes paraissent,
+            // que la caméra bouge ou que la nuit tombe ; l'icône et le trajet en cours sont dessinés par-dessus, à chaque image.
+            CarteDuParcours(parcours: p, version: versionParcours,
+                            finis: p.finis(a: temps),
+                            sousVisibles: sousVisibles,
+                            sousActive: actuelle.map { [$0.arret, $0.sous] } ?? [],
+                            couleur: couleur, couleurNuit: voyage.couleurNuit(apres: jour), camera: camera, nuit: nuit,
+                            changerCamera: { camera = $0 },
+                            cameraBouge: { region in
+                                mouvementsCarte += 1
+                                regionVisible = region
+                            })
+                .equatable()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { tailleCarte = $0 }
+                .safeAreaPadding(EdgeInsets(top: hauteurHaut + 8, leading: 0, bottom: hauteurBas + 8, trailing: 0))
+                // Pas de voile flou sous la barre du haut : la carte reste nette jusqu'en haut.
+                .sansEffetDeBord()
+                // La lumière de l'heure, qui change en continu avec le soleil.
+                .overlay {
+                    Self.voileCarte(hauteurSoleil: hauteurSoleil)
+                        .blendMode(.multiply)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
                 }
-            }
-            // Les trajets finis ; celui en cours est dessiné par-dessus la carte, avec l'icône : la carte n'a pas
-            // à refaire un tracé à chaque image.
-            ForEach(finis, id: \.self) { i in
-                MapPolyline(coordinates: p.morceaux[i].points)
-                    .stroke(couleur, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-            }
-            ForEach(p.arrets) { a in
-                Annotation(a.titre, coordinate: a.coordonnee) { repere(a) }
-            }
-            ForEach(Array(p.arrets.enumerated()), id: \.element.id) { i, a in
-                let visibles = p.sousEtapesVisibles(a, a: temps)
-                let actuelle = p.sousArret(a: temps)
-                ForEach(a.sous) { s in
-                    Annotation(s.titre, coordinate: s.coordonnee) {
-                        repereSous(s, visible: visibles, actif: actuelle?.arret == i && a.sous.firstIndex { $0.id == s.id } == actuelle?.sous)
-                    }
-                    .annotationTitles(.hidden)
-                }
-            }
-        }
-        .mapStyle(.standard(pointsOfInterest: .excludingAll))
-        .onMapCameraChange(frequency: .continuous) { contexte in
-            mouvementsCarte += 1
-            regionVisible = contexte.region
-        }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { tailleCarte = $0 }
-        // Les cadrages laissent libre le haut de la carte, où s'affiche le nom de l'étape.
-        .safeAreaPadding(.top, Disposition.hauteurBandeau + 12)
-        // Par-dessus la carte : le nom de l'étape, ses photos dans les coins les plus libres, et l'icône,
-        // qui reste ainsi au-dessus des repères des étapes.
-        .overlay {
-            GeometryReader { geo in
-                let _ = mouvementsCarte
-                let origine = geo.frame(in: .global).origin
-                let ecran: (CLLocationCoordinate2D) -> CGPoint? = { c in
-                    proxy.convert(c, to: .global).map { CGPoint(x: $0.x - origine.x, y: $0.y - origine.y) }
-                }
-                let pointIcone = position.flatMap(ecran)
-                let images = imagesActuelles(p)
-                let nombre = min(images?.nombre ?? 0, 2)
-                let place = Disposition(taille: geo.size, aEviter: pointsAEviter(p, ecran), icone: pointIcone)
-                let cle = images.map { "\($0.id)-\(nombre)" } ?? ""
-                let choisis = coinsPhotos.cle == cle ? coinsPhotos.coins : place.meilleurs(nombre)
-                let titre = cleTitre(p)
-                ZStack(alignment: .topLeading) {
-                    if let enCours {
-                        traceEnCours(enCours.compactMap(ecran), reperes: p.arrets.compactMap { ecran($0.coordonnee) },
-                                     reperesSous: p.arrets.filter { p.sousEtapesVisibles($0, a: temps) }.flatMap { $0.sous.compactMap { ecran($0.coordonnee) } })
-                    }
-                    if let images {
-                        ForEach(choisis.filter { $0 < place.coins.count }, id: \.self) { coin in
-                            let k = choisis.firstIndex(of: coin) ?? 0
-                            photo(images, k, cadre: place.coins[coin])
-                                .id("\(images.id)-\(k)-\(coin)")
-                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                // Par-dessus la carte : le trajet en cours, les photos de l'étape sur un côté, et l'icône,
+                // qui reste ainsi au-dessus des repères des étapes.
+                .overlay {
+                    GeometryReader { geo in
+                        let _ = mouvementsCarte
+                        let origine = geo.frame(in: .global).origin
+                        let ecran: (CLLocationCoordinate2D) -> CGPoint? = { c in
+                            proxy.convert(c, to: .global).map { CGPoint(x: $0.x - origine.x, y: $0.y - origine.y) }
+                        }
+                        let pointIcone = position.flatMap(ecran)
+                        let images = imagesActuelles(p)
+                        // Les photos restent entre le nom de l'étape et les commandes.
+                        let haut = basDuHaut > 0 ? basDuHaut - origine.y + 8 : 8
+                        let bas = (hautDuBas > 0 ? hautDuBas - origine.y : geo.size.height) - 8
+                        let cote = min(300, max(140, geo.size.width * 0.3), max((bas - haut) * 0.6, 100))
+                        let places = Self.emplacements(taille: geo.size, haut: haut, bas: bas, cote: cote)
+                        let choisies = placePhotos.map { $0.cle == images?.id ? $0.indices.filter { $0 < places.count } : [] } ?? []
+                        // L'icône passe sous une photo : elles cherchent une autre place.
+                        let couverte = pointIcone.map { q in
+                            choisies.contains { Self.cadre(places[$0], cote: cote).insetBy(dx: -24, dy: -24).contains(q) }
+                        } ?? false
+                        // Ce qui peut changer la place libre : d'autres photos, la caméra qui s'arrête ou que l'on déplace,
+                        // des sous-étapes qui paraissent, l'icône qui passe dessous, la taille de l'écran.
+                        let declencheur = "\(images?.id ?? "")|\(mouvement == nil)|\(couverte)|\(sousVisibles)|\(Self.cleRegion(regionVisible))|\(Int(geo.size.width))×\(Int(geo.size.height))"
+                        ZStack(alignment: .topLeading) {
+                            if let enCours {
+                                traceEnCours(enCours.compactMap(ecran), reperes: p.arrets.compactMap { ecran($0.coordonnee) },
+                                             reperesSous: p.arrets.filter { p.sousEtapesVisibles($0, a: temps) }.flatMap { $0.sous.compactMap { ecran($0.coordonnee) } })
+                            }
+                            ZStack(alignment: .topLeading) {
+                                if let images, !choisies.isEmpty {
+                                    // k photos à la fois, une par place ; s'il y en a plus, elles défilent par groupes de k.
+                                    let k = min(choisies.count, images.nombre)
+                                    let page = pageDevant(images, k)
+                                    ForEach(0..<k, id: \.self) { j in
+                                        let devant = (page * k + j) % images.nombre
+                                        pile(images, devant: devant, suivante: images.nombre > k ? (devant + k) % images.nombre : nil, cote: cote)
+                                            // Les photos changent l'une après l'autre, pas toutes d'un coup.
+                                            .animation(.spring(duration: 0.55, bounce: 0.15).delay(Double(j) * 0.15), value: page)
+                                            .position(places[choisies[j]])
+                                            .id("\(images.id)-\(j)")
+                                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                                    }
+                                }
+                            }
+                            .animation(.spring(duration: 0.5, bounce: 0.2), value: "\(images?.id ?? "")|\(choisies)")
+                            if let pointIcone { icone(mode).position(pointIcone) }
+                        }
+                        // Les places des photos se choisissent quand elles apparaissent, quand la caméra s'arrête et quand l'icône
+                        // les rejoint ; pas à chaque image : compter ce que le tracé recouvre coûte trop pour cela.
+                        .onChange(of: declencheur, initial: true) {
+                            guard let images else { placePhotos = nil; return }
+                            if mouvement != nil, !choisies.isEmpty { return }
+                            let scores = Self.encombrements(places, cote: cote, aEviter: pointsAEviter(p, ecran), icone: pointIcone)
+                            // La photo principale reste où elle est tant que le tracé y passe à peine ; les autres,
+                            // tant que rien du parcours ne passe dessous.
+                            var garde = choisies.enumerated().filter { j, i in j == 0 ? scores[i] < 4 : scores[i] == 0 }.map(\.element)
+                            let ordre = scores.indices.sorted { (scores[$0], $0) < (scores[$1], $1) }
+                            if garde.isEmpty, let meilleure = ordre.first { garde = [meilleure] }
+                            // D'autres photos à côté, seulement là où rien du parcours ne passe, sans se chevaucher.
+                            for i in ordre where garde.count < min(images.nombre, 4) && scores[i] == 0 && !garde.contains(i) {
+                                let zone = Self.cadre(places[i], cote: cote).insetBy(dx: -10, dy: -10)
+                                if !garde.contains(where: { zone.intersects(Self.cadre(places[$0], cote: cote)) }) { garde.append(i) }
+                            }
+                            if garde != choisies { placePhotos = PlacePhotos(cle: images.id, indices: garde) }
                         }
                     }
-                    titreEtape(p)
-                        .id(titre)
-                        .transition(.asymmetric(insertion: .modifier(active: Apparition(part: 1, echelle: 1.25), identity: Apparition(part: 0, echelle: 1)),
-                                                removal: .modifier(active: Apparition(part: 1, echelle: 0.85), identity: Apparition(part: 0, echelle: 1))))
-                        .frame(width: max(place.bandeau.width, 0), height: place.bandeau.height)
-                        .position(x: place.bandeau.midX, y: place.bandeau.midY)
-                    if let pointIcone { icone(mode).position(pointIcone) }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
                 }
-                .animation(.easeInOut(duration: 0.35), value: "\(cle)|\(choisis)")
-                .animation(.easeOut(duration: 0.45), value: titre)
-                // Les coins sont choisis à l'apparition des photos, puis ne bougent plus…
-                .onChange(of: cle, initial: true) { _, nouvelle in
-                    coinsPhotos = CoinsPhotos(cle: nouvelle, coins: place.meilleurs(nombre))
-                }
-                // … sauf si l'un d'eux se retrouve couvert alors qu'un autre coin est libre.
-                .onChange(of: place.aDeplacer(choisis)) { _, deplacer in
-                    if deplacer { coinsPhotos = CoinsPhotos(cle: cle, coins: place.meilleurs(nombre)) }
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
         }
+    }
+
+    /// Où poser les photos : sur les côtés de la carte, en haut, en bas ou au milieu, entre le nom de l'étape et les commandes.
+    /// Dans l'ordre de préférence à égalité.
+    private static func emplacements(taille: CGSize, haut: CGFloat, bas: CGFloat, cote: CGFloat) -> [CGPoint] {
+        let marge: CGFloat = 18
+        let gauche = marge + cote / 2, droite = max(taille.width - marge - cote / 2, gauche)
+        // En bas, la place du logo et des mentions de Plans.
+        let yHaut = haut + cote / 2 + 6, yBas = bas - cote / 2 - 30
+        guard yBas > yHaut else {
+            let y = (haut + bas) / 2
+            return [CGPoint(x: droite, y: y), CGPoint(x: gauche, y: y)]
+        }
+        let yMilieu = (yHaut + yBas) / 2
+        return [CGPoint(x: droite, y: yHaut), CGPoint(x: gauche, y: yHaut), CGPoint(x: droite, y: yBas),
+                CGPoint(x: gauche, y: yBas), CGPoint(x: droite, y: yMilieu), CGPoint(x: gauche, y: yMilieu)]
+    }
+
+    /// La région affichée, à un dixième de sa taille près : change quand la carte bouge vraiment, pas au moindre frémissement.
+    private static func cleRegion(_ r: MKCoordinateRegion?) -> String {
+        guard let r, r.span.latitudeDelta > 0, r.span.longitudeDelta > 0 else { return "" }
+        let pasLat = r.span.latitudeDelta / 10, pasLon = r.span.longitudeDelta / 10
+        return "\(Int((r.center.latitude / pasLat).rounded())),\(Int((r.center.longitude / pasLon).rounded())),\(Int(log2(r.span.latitudeDelta) * 4))"
+    }
+
+    private static func cadre(_ centre: CGPoint, cote: CGFloat) -> CGRect {
+        CGRect(x: centre.x - cote / 2, y: centre.y - cote / 2, width: cote, height: cote)
+    }
+
+    /// Combien de points du parcours passent sous chaque emplacement (beaucoup plus si l'icône y est).
+    private static func encombrements(_ places: [CGPoint], cote: CGFloat, aEviter: [CGPoint], icone: CGPoint?) -> [Int] {
+        places.map { c in
+            let zone = cadre(c, cote: cote).insetBy(dx: -14, dy: -14)
+            var n = aEviter.reduce(0) { $0 + (zone.contains($1) ? 1 : 0) }
+            if let icone, zone.insetBy(dx: -24, dy: -24).contains(icone) { n += 1000 }
+            return n
         }
     }
 
@@ -897,18 +1070,16 @@ struct ParcoursJourView: View {
                 Text(a.titre).font(.title.bold()).lineLimit(1)
                 if let k = sousAffichee(p, i) {
                     Label(a.sous[k].titre, systemImage: "arrow.turn.down.right")
-                        .font(.headline).foregroundStyle(couleur).lineLimit(1)
+                        .font(.headline).foregroundStyle(couleur.eclaircie(0.45)).lineLimit(1)
                 } else if !Self.horaires(a).isEmpty {
-                    Text(Self.horaires(a)).font(.headline).foregroundStyle(.secondary)
+                    Text(Self.horaires(a)).font(.headline).foregroundStyle(.white.opacity(0.85))
                 }
             }
         }
         .minimumScaleFactor(0.6)
         .multilineTextAlignment(.center)
-        .shadow(color: Color.fondParcours, radius: 1)
-        .shadow(color: Color.fondParcours, radius: 1)
-        .shadow(color: Color.fondParcours, radius: 3)
-        .shadow(color: Color.fondParcours.opacity(0.8), radius: 8)
+        // Posé sur le ciel du bandeau : une ombre un peu plus marquée que le reste, le titre restant lisible sur un nuage clair.
+        .shadow(color: .black.opacity(0.3), radius: 3, y: 1)
         .padding(.horizontal, 8)
     }
 
@@ -923,11 +1094,11 @@ struct ParcoursJourView: View {
 
     /// Les images de l'étape dont on approche, où l'on est ou que l'on quitte (de la moitié du trajet aller
     /// à la moitié du trajet suivant) ; celles de la sous-étape quand on s'y trouve et qu'elle en a.
-    private func imagesActuelles(_ p: ParcoursJour) -> (id: String, images: ParcoursJour.Images, nombre: Int)? {
+    private func imagesActuelles(_ p: ParcoursJour) -> ImagesAffichees? {
         guard let i = arretAffiche(p) else { return nil }
         let a = p.arrets[i]
-        func resultat(_ id: String, _ images: ParcoursJour.Images) -> (id: String, images: ParcoursJour.Images, nombre: Int)? {
-            images.vide ? nil : (id, images, max(images.documents.count, 1))
+        func resultat(_ id: String, _ images: ParcoursJour.Images) -> ImagesAffichees? {
+            images.vide ? nil : ImagesAffichees(id: id, images: images, nombre: max(images.documents.count, 1))
         }
         if let k = sousAffichee(p, i), let r = resultat(a.sous[k].id, a.sous[k].images) { return r }
         return resultat(a.id, a.images)
@@ -955,34 +1126,74 @@ struct ParcoursJourView: View {
     private static func clePhoto(_ d: Document) -> String { "doc-\(d.uid)-\(d.donnees.count)" }
     private static func clePhoto(_ url: URL) -> String { "url-\(url.absoluteString)" }
 
-    private func photo(_ i: (id: String, images: ParcoursJour.Images, nombre: Int), _ k: Int, cadre: CGRect) -> some View {
+    /// Les photos de l'étape, en pile sur un côté de la carte. Quand il y en a plusieurs, elles défilent : celle de devant
+    /// s'en va sur le côté et la suivante, qui dépassait derrière, passe devant ; un badge dit où l'on en est (2 / 5).
+    private func pile(_ i: ImagesAffichees, devant k: Int, suivante: Int?, cote: CGFloat) -> some View {
+        ZStack {
+            if let suivante {
+                photo(i, suivante, cote: cote * 0.92)
+                    .rotationEffect(.degrees(5))
+                    .offset(x: cote * 0.07, y: -cote * 0.04)
+                    .id("derriere-\(suivante)")
+                    .transition(.opacity)
+            }
+            photo(i, k, cote: cote)
+                .rotationEffect(.degrees(-2))
+                .overlay(alignment: .bottomTrailing) {
+                    if suivante != nil {
+                        Text("\(k + 1) / \(i.nombre)").font(.callout.bold()).monospacedDigit().foregroundStyle(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(10)
+                    }
+                }
+                .id("devant-\(k)")
+                // La suivante vient de derrière ; celle qui s'en va glisse sur le côté en tournant.
+                .transition(.asymmetric(
+                    insertion: .modifier(active: Defilement(decalage: cote * 0.07, rotation: 7, echelle: 0.92, opacite: 0.6),
+                                         identity: Defilement(decalage: 0, rotation: 0, echelle: 1, opacite: 1)),
+                    removal: .modifier(active: Defilement(decalage: -cote * 0.7, rotation: -14, echelle: 0.95, opacite: 0),
+                                       identity: Defilement(decalage: 0, rotation: 0, echelle: 1, opacite: 1))))
+                .zIndex(1)
+        }
+        .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+    }
+
+    /// Combien de photos du lieu sont montrées en même temps : autant que de places libres autour du tracé.
+    private func aLaFois(_ i: ImagesAffichees) -> Int {
+        guard let place = placePhotos, place.cle == i.id, !place.indices.isEmpty else { return 1 }
+        return min(place.indices.count, i.nombre)
+    }
+
+    /// Temps passé sur un groupe de `k` photos (secondes, à vitesse ×1) : un peu plus quand il y en a plusieurs à regarder.
+    private func dureeGroupe(_ k: Int) -> Double { dureePhoto + 0.6 * Double(max(k, 1) - 1) }
+
+    /// Le groupe de photos montré : un nouveau toutes les `dureeGroupe` secondes de lecture passées sur le lieu ;
+    /// la pause les arrête. Une fois toutes vues, elles recommencent tant qu'on y reste.
+    private func pageDevant(_ i: ImagesAffichees, _ k: Int) -> Int {
+        guard i.nombre > k else { return 0 }
+        return Int((photosVues[i.id] ?? 0) / dureeGroupe(k))
+    }
+
+    private func photo(_ i: ImagesAffichees, _ k: Int, cote: CGFloat) -> some View {
         Group {
             if k < i.images.documents.count, let image = imagesPretes[Self.clePhoto(i.images.documents[k])] {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else if k >= i.images.documents.count, let url = i.images.url, let image = imagesPretes[Self.clePhoto(url)] {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else if k < i.images.documents.count {
-                VignetteDocument(document: i.images.documents[k], cote: 300)
+                VignetteDocument(document: i.images.documents[k], cote: Self.definitionPhotos)
             } else if let url = i.images.url {
                 AsyncImage(url: url) { $0.resizable().scaledToFill() } placeholder: { Color.secondary.opacity(0.2) }
             }
         }
-        .frame(width: cadre.width, height: cadre.height)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white, lineWidth: 3))
-        .overlay(alignment: .bottomTrailing) {
-            // Plus de photos qu'il n'y a de place : leur nombre.
-            if k == 1, i.nombre > 2 {
-                Text("+\(i.nombre - 2)").font(.caption.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .padding(6)
-            }
-        }
-        .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
-        .rotationEffect(.degrees(k == 0 ? -3 : 3))
-        .position(x: cadre.midX, y: cadre.midY)
+        .frame(width: cote, height: cote)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white, lineWidth: 4))
     }
+
+    /// Les photos sont décodées à cette taille (en pixels) : nettes jusqu'à 300 points sur un écran Retina.
+    private static let definitionPhotos = 640
 
     /// Les points à l'écran du parcours affiché (tracés, repères), resserrés le long des lignes droites :
     /// le nom et les photos se placent là où il y en a le moins.
@@ -1012,43 +1223,16 @@ struct ParcoursJourView: View {
         for m in p.morceaux where m.points.count > 1 {
             if m.trajet || (m.trajetSous && p.sousEtapesVisibles(p.arrets[m.arret], a: temps)) { ligne(m.points) }
         }
+        // Les repères, et leur nom écrit dessous (sur une centaine de points de large).
+        func repere(_ q: CGPoint) {
+            r.append(q)
+            for dx in stride(from: -50.0, through: 50.0, by: 25) { r.append(CGPoint(x: q.x + dx, y: q.y + 24)) }
+        }
         for a in p.arrets {
-            if let q = ecran(a.coordonnee) { r.append(q) }
-            if p.sousEtapesVisibles(a, a: temps) { r += a.sous.compactMap { ecran($0.coordonnee) } }
+            if let q = ecran(a.coordonnee) { repere(q) }
+            if p.sousEtapesVisibles(a, a: temps) { a.sous.compactMap { ecran($0.coordonnee) }.forEach(repere) }
         }
         return r
-    }
-
-    private func repere(_ a: ParcoursJour.Arret) -> some View {
-        Group {
-            if let rang = a.rang {
-                Text("\(rang)").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-            } else {
-                Image(systemName: a.symbole).font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-            }
-        }
-        .frame(width: 24, height: 24)
-        .background(a.genre == .hotel ? voyage.couleurNuit(apres: jour) : couleur, in: Circle())
-        .overlay(Circle().stroke(.white, lineWidth: 2))
-        .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-    }
-
-    private func repereSous(_ s: ParcoursJour.SousArret, visible: Bool, actif: Bool) -> some View {
-        VStack(spacing: 2) {
-            Text("\(s.rang)")
-                .font(.system(size: 10, weight: .bold)).foregroundStyle(couleur)
-                .frame(width: 20, height: 20)
-                .background(.white, in: Circle())
-                .overlay(Circle().stroke(couleur, lineWidth: 2))
-                .scaleEffect(actif ? 1.3 : 1)
-            Text(s.titre).font(.caption2.weight(.semibold)).lineLimit(1)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(.regularMaterial, in: Capsule())
-        }
-        .opacity(visible ? 1 : 0)
-        .scaleEffect(visible ? 1 : 0.2)
-        .animation(.spring(duration: 0.4), value: visible)
-        .animation(.spring(duration: 0.3), value: actif)
     }
 
     private func icone(_ mode: ModeTransport?) -> some View {
@@ -1127,14 +1311,17 @@ struct ParcoursJourView: View {
         return meteo.liste(proche, jour: jour)
     }
 
-    /// Le ciel de l'heure au lieu où l'on est : ses couleurs et le temps qu'il fait.
-    private func etatCiel(_ p: ParcoursJour, meteo liste: [MeteoHeure]) -> EtatCiel {
+    /// Le ciel de l'heure au lieu où l'on est : ses couleurs, la hauteur du soleil et le temps qu'il fait.
+    private func etatCiel(_ p: ParcoursJour) -> EtatCiel {
         let lieu = p.position(a: temps) ?? p.arrets.first?.coordonnee ?? CLLocationCoordinate2D()
         let instant = ParcoursJour.instant(jour, temps, zone: zone)
         let hauteur = Soleil.hauteur(instant, lieu)
-        let actuelle = MeteoHoraire.a(instant, dans: liste)
+        let actuelle = MeteoHoraire.a(instant, dans: meteoActuelle(p))
         let couleurs = Soleil.couleursCiel(hauteur: hauteur, gris: actuelle?.gris ?? 0)
-        return EtatCiel(haut: couleurs.haut, bas: couleurs.bas, hauteur: hauteur, code: actuelle?.code)
+        // La nuit, un ciel sans nuages n'est pas « ensoleillé ».
+        let libelle = actuelle?.code == 0 && hauteur < -0.833 ? "Ciel dégagé" : actuelle?.libelle
+        return EtatCiel(haut: couleurs.haut, bas: couleurs.bas, hauteur: hauteur, code: actuelle?.code,
+                        temperature: actuelle?.temperature, libelle: libelle)
     }
 
     private func distance(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
@@ -1177,22 +1364,24 @@ struct ParcoursJourView: View {
         lecture = true
     }
 
-    /// Décode d'avance les photos qui s'afficheront (deux par étape au plus).
+    /// Décode d'avance les photos qui s'afficheront : les deux premières de chaque lieu d'abord, puis les suivantes, qui défileront.
     private func chargerPhotos(_ p: ParcoursJour) async {
         let toutes = p.arrets.flatMap { [$0.images] + $0.sous.map(\.images) }
+        let documents = toutes.flatMap { $0.documents.prefix(2) } + toutes.flatMap { $0.documents.dropFirst(2).prefix(18) }
+        for d in documents {
+            let cle = Self.clePhoto(d)
+            guard imagesPretes[cle] == nil else { continue }
+            let donnees = d.donnees, ext = d.extensionFichier, uid = d.uid
+            let image = await Task.detached(priority: .userInitiated) {
+                VignettesDocuments.image(de: donnees, extensionFichier: ext, cle: uid, cote: Self.definitionPhotos)
+            }.value
+            if let image { imagesPretes[cle] = image }
+        }
+        // Les lieux sans album : la photo en ligne.
         for images in toutes {
-            for d in images.documents.prefix(2) {
-                let cle = Self.clePhoto(d)
-                guard imagesPretes[cle] == nil else { continue }
-                let donnees = d.donnees, ext = d.extensionFichier, uid = d.uid
-                let image = await Task.detached(priority: .userInitiated) {
-                    VignettesDocuments.image(de: donnees, extensionFichier: ext, cle: uid, cote: 300)
-                }.value
-                if let image { imagesPretes[cle] = image }
-            }
             if images.documents.isEmpty, let url = images.url, imagesPretes[Self.clePhoto(url)] == nil,
                let (donnees, _) = try? await URLSession.shared.data(from: url) {
-                let image = await Task.detached(priority: .userInitiated) { PhotoAlbum.vignette(donnees, cle: url.absoluteString, cote: 300) }.value
+                let image = await Task.detached(priority: .userInitiated) { PhotoAlbum.vignette(donnees, cle: url.absoluteString, cote: Self.definitionPhotos) }.value
                 if let image { imagesPretes[Self.clePhoto(url)] = image }
             }
         }
@@ -1251,9 +1440,25 @@ struct ParcoursJourView: View {
         }
         guard lecture, let dt, dt > 0, let p = parcours else { return }
         if let attente = parcoursEnAttente, ParcoursJour.memeTrace(p, attente, a: temps) {
-            parcours = attente
-            parcoursEnAttente = nil
+            remplacer(par: attente)
         }
+        // Les photos du lieu défilent en temps réel (par groupes quand plusieurs tiennent à l'écran).
+        var photosAVoir: (vu: Double, total: Double)?
+        if let images = imagesActuelles(p), images.nombre > 1 {
+            let vu = (photosVues[images.id] ?? 0) + dt * facteur
+            photosVues[images.id] = vu
+            let groupe = aLaFois(images)
+            photosAVoir = (vu, Double((images.nombre + groupe - 1) / groupe) * dureeGroupe(groupe))
+        }
+        // Le temps passé sur le transport en cours ; celui où des photos restent à voir ne compte pas.
+        let photosEnCours = photosAVoir.map { $0.vu < $0.total } ?? false
+        let k = p.indice(a: temps)
+        if p.morceaux[k].bouge {
+            if suiviTrajet?.morceau != k { suiviTrajet = SuiviTrajet(morceau: k) }
+            if !photosEnCours { suiviTrajet?.ecoule += dt }
+            suiviTrajet?.duree += dt
+        }
+        if approcher(p, dt: dt) { return }
         var avance = dt * p.vitesse * facteur
         // L'icône ne dépasse pas la vitesse maximale à l'écran : l'horloge ralentit pendant les trajets rapides.
         if let a = p.position(a: temps), let b = p.position(a: min(p.fin, temps + avance)),
@@ -1264,22 +1469,51 @@ struct ParcoursJourView: View {
             let permis = vitesseMax * facteur * dt
             if ecran > permis { avance *= permis / ecran }
         }
+        let m = p.morceaux[k]
+        // Un transport ne dure pas plus de `dureeMaxTrajet` secondes : l'icône accélère s'il le faut pour arriver à temps.
+        // Tant que des photos restent à voir, il garde son allure, pour qu'on ait le temps de les regarder.
+        if m.bouge, !photosEnCours, let suivi = suiviTrajet, suivi.morceau == k {
+            let restant = max(dureeMaxTrajet / facteur - suivi.ecoule, 0.5)
+            avance = max(avance, (m.fin - temps) / restant * dt)
+        }
+        // Ni moins de `dureeMinTrajet` secondes : sur un trajet très court, l'icône ralentit pour qu'on la voie avancer.
+        if m.bouge, let suivi = suiviTrajet, suivi.morceau == k {
+            let restant = dureeMinTrajet / facteur - suivi.duree
+            if restant > dt { avance = min(avance, (m.fin - temps) / restant * dt) }
+        }
+        // Au moment de repartir d'un lieu, la lecture attend que ses photos aient toutes été vues.
+        let depart = !m.bouge && (k + 1 >= p.morceaux.count || p.morceaux[k + 1].bouge)
+        if depart, let photosAVoir, photosAVoir.vu < photosAVoir.total, temps + avance >= m.fin - 0.01 {
+            avance = max(0, m.fin - 0.01 - temps)
+        }
+        if m.trajet { preparerApproche(p, k, allure: avance / dt) }
         temps = min(p.fin, temps + avance)
         if temps >= p.fin { lecture = false }
     }
 
     /// Ce que la caméra doit montrer : le trajet en cours (départ et arrivée), ou une étape et ses sous-étapes.
-    private var cleCamera: String? {
-        guard let p = parcours, !p.morceaux.isEmpty else { return nil }
-        let i = p.indice(a: temps)
+    private var cleCamera: String? { parcours.flatMap { cleCamera($0, a: temps) } }
+
+    private func cleCamera(_ p: ParcoursJour, a t: Double) -> String? {
+        guard !p.morceaux.isEmpty else { return nil }
+        let i = p.indice(a: t)
         let m = p.morceaux[i]
         if m.trajet { return "t\(i)" }
-        if p.sousEtapesVisibles(p.arrets[m.arret], a: temps) { return "s\(m.arret)" }
+        if p.sousEtapesVisibles(p.arrets[m.arret], a: t) { return "s\(m.arret)" }
         return nil
     }
 
     private func cadrer(_ cle: String?) {
-        guard let p = parcours, let cle, let n = Int(cle.dropFirst()) else { return }
+        // Pendant une approche, c'est elle qui mène la caméra ; à l'arrivée, elle a déjà cadré l'étape.
+        if approche != nil { return }
+        if let cle, cle == approcheFaite { approcheFaite = nil; return }
+        approcheFaite = nil
+        guard let p = parcours, let cle, let region = regionCadrage(p, cle) else { return }
+        animerCamera(vers: region)
+    }
+
+    private func regionCadrage(_ p: ParcoursJour, _ cle: String) -> MKCoordinateRegion? {
+        guard let n = Int(cle.dropFirst()) else { return nil }
         var points: [CLLocationCoordinate2D] = []
         if cle.hasPrefix("t"), n < p.morceaux.count {
             let m = p.morceaux[n]
@@ -1289,8 +1523,59 @@ struct ParcoursJourView: View {
         } else if cle.hasPrefix("s"), n < p.arrets.count {
             points = [p.arrets[n].coordonnee] + p.arrets[n].sous.map(\.coordonnee)
         }
-        guard let region = ParcoursJour.region(points) else { return }
-        animerCamera(vers: region)
+        return ParcoursJour.region(points)
+    }
+
+    /// En fin de trajet, vers une étape qui sera cadrée de près : quand il ne reste plus, à l'allure actuelle, que le temps
+    /// d'un zoom, le zoom commence ; il s'achèvera quand l'icône se posera sur l'étape.
+    private func preparerApproche(_ p: ParcoursJour, _ k: Int, allure: Double) {
+        guard approche == nil, allure > 0, let depart = regionVisible else { return }
+        let fin = p.morceaux[k].fin
+        let reste = (fin - temps) / allure
+        let dureeVoulue = dureeZoom / facteur
+        guard reste <= dureeVoulue, fin > temps,
+              let cle = cleCamera(p, a: fin + 0.01), cle.hasPrefix("s"), let cible = regionCadrage(p, cle) else { return }
+        // Un trajet trop court pour un zoom entier : le zoom prend un peu plus, et l'icône ralentit d'autant.
+        let duree = max(reste, dureeVoulue * 0.7)
+        mouvement = nil
+        approche = Approche(morceau: k, cle: cle, depart: depart, cible: cible, tDebut: temps, tFin: fin,
+                            duree: duree, elan: min(allure * duree / (fin - temps), 3))
+    }
+
+    /// Une image de l'approche : l'icône avance d'abord à son allure, puis ralentit pour se poser sur l'étape
+    /// à la fin du zoom ; la caméra glisse vers le cadrage de l'étape en gardant toujours l'icône à l'écran.
+    /// Renvoie false s'il n'y a pas (ou plus) d'approche en cours.
+    private func approcher(_ p: ParcoursJour, dt: Double) -> Bool {
+        guard var a = approche else { return false }
+        guard p.indice(a: temps) == a.morceau, temps >= a.tDebut - 0.01 else { approche = nil; return false }
+        a.ecoule += dt
+        let u = min(a.ecoule / a.duree, 1)
+        // Courbe d'Hermite : départ à l'allure du trajet (elan), arrivée à vitesse nulle.
+        let avancement = (u * u * u - 2 * u * u + u) * a.elan + (-2 * u * u * u + 3 * u * u)
+        temps = min(a.tFin, a.tDebut + (a.tFin - a.tDebut) * avancement)
+        var region = MouvementCamera.interpoler(a.depart, a.cible, MouvementCamera.douceur(u))
+        if let icone = p.position(a: temps) { region = Self.inclure(icone, dans: region) }
+        var sansAnimation = Transaction()
+        sansAnimation.disablesAnimations = true
+        withTransaction(sansAnimation) { camera = .region(region) }
+        if u >= 1 {
+            approche = nil
+            approcheFaite = a.cle
+        } else {
+            approche = a
+        }
+        return true
+    }
+
+    /// La région agrandie juste assez pour que le point y soit, avec une marge d'un cinquième de sa taille.
+    private static func inclure(_ q: CLLocationCoordinate2D, dans r: MKCoordinateRegion) -> MKCoordinateRegion {
+        let mLat = r.span.latitudeDelta * 0.2, mLon = r.span.longitudeDelta * 0.2
+        let minLat = min(r.center.latitude - r.span.latitudeDelta / 2, q.latitude - mLat)
+        let maxLat = max(r.center.latitude + r.span.latitudeDelta / 2, q.latitude + mLat)
+        let minLon = min(r.center.longitude - r.span.longitudeDelta / 2, q.longitude - mLon)
+        let maxLon = max(r.center.longitude + r.span.longitudeDelta / 2, q.longitude + mLon)
+        return MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+                                  span: MKCoordinateSpan(latitudeDelta: maxLat - minLat, longitudeDelta: maxLon - minLon))
     }
 
     /// Mène la caméra jusqu'à la région en `dureeZoom` secondes, image par image (à chaque tic de l'horloge) :
@@ -1311,22 +1596,42 @@ private struct MouvementCamera {
 
     func region(a date: Date) -> (MKCoordinateRegion, fini: Bool) {
         let f = min(max(date.timeIntervalSince(debut) / duree, 0), 1)
-        let e = f < 0.5 ? 2 * f * f : 1 - pow(-2 * f + 2, 2) / 2
+        return (Self.interpoler(depart, arrivee, Self.douceur(f)), f >= 1)
+    }
+
+    /// Départ et arrivée en douceur.
+    static func douceur(_ f: Double) -> Double { f < 0.5 ? 2 * f * f : 1 - pow(-2 * f + 2, 2) / 2 }
+
+    static func interpoler(_ depart: MKCoordinateRegion, _ arrivee: MKCoordinateRegion, _ e: Double) -> MKCoordinateRegion {
         func melange(_ a: Double, _ b: Double) -> Double { a + (b - a) * e }
         func echelle(_ a: Double, _ b: Double) -> Double { exp(melange(log(max(a, 1e-6)), log(max(b, 1e-6)))) }
-        let region = MKCoordinateRegion(
+        return MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: melange(depart.center.latitude, arrivee.center.latitude),
                                            longitude: melange(depart.center.longitude, arrivee.center.longitude)),
             span: MKCoordinateSpan(latitudeDelta: echelle(depart.span.latitudeDelta, arrivee.span.latitudeDelta),
                                    longitudeDelta: echelle(depart.span.longitudeDelta, arrivee.span.longitudeDelta)))
-        return (region, f >= 1)
     }
 }
 
-/// Les coins choisis pour les photos d'une étape (`cle` : l'étape et le nombre de photos).
-private struct CoinsPhotos: Equatable {
-    var cle = ""
-    var coins: [Int] = []
+/// Le transport en cours (`morceau`) et le temps réel passé dessus : `ecoule` hors photos à regarder, `duree` en tout.
+private struct SuiviTrajet {
+    var morceau: Int
+    var ecoule: Double = 0
+    var duree: Double = 0
+}
+
+/// L'approche d'une étape cadrée de près, sur la fin du trajet `morceau` (de `tDebut` à `tFin`, en minutes de la journée),
+/// en `duree` secondes réelles. `elan` : l'allure de l'icône au début, rapportée à l'allure moyenne de l'approche.
+private struct Approche {
+    var morceau: Int
+    var cle: String
+    var depart: MKCoordinateRegion
+    var cible: MKCoordinateRegion
+    var tDebut: Double
+    var tFin: Double
+    var duree: Double
+    var elan: Double
+    var ecoule: Double = 0
 }
 
 /// L'effet du titre : il apparaît en se précisant (flou, grossi, transparent → net) et disparaît de même.
@@ -1341,48 +1646,125 @@ private struct Apparition: ViewModifier {
     }
 }
 
-/// Où poser, sur la carte, le titre de l'étape (toujours en haut) et ses photos : les quatre coins,
-/// classés selon le nombre de points du parcours qui y passent (et jamais sur l'icône).
-private struct Disposition: Equatable {
-    static let hauteurBandeau: CGFloat = 64
-    static let cotePhoto: CGFloat = 92
-    var bandeau: CGRect
-    var coins: [CGRect]
-    var encombrements: [Int]
+/// Les images montrées à un moment du parcours.
+private struct ImagesAffichees {
+    let id: String
+    let images: ParcoursJour.Images
+    let nombre: Int
+}
 
-    init(taille: CGSize, aEviter: [CGPoint], icone: CGPoint?) {
-        let marge: CGFloat = 10, hb = Self.hauteurBandeau, cote = Self.cotePhoto
-        // En bas à gauche : le logo et les mentions de Plans.
-        let pied: CGFloat = 30
-        let w = taille.width, h = taille.height
-        bandeau = CGRect(x: marge, y: 6, width: max(w - 2 * marge, 0), height: hb)
-        guard w > cote * 2 + marge * 3, h > cote * 2 + hb + pied else { coins = []; encombrements = []; return }
-        let yHaut = bandeau.maxY + 6, yBas = h - pied - cote
-        // Ordre de préférence à égalité : en haut à droite, en haut à gauche, en bas à droite, en bas à gauche.
-        coins = [CGRect(x: w - marge - cote, y: yHaut, width: cote, height: cote),
-                 CGRect(x: marge, y: yHaut, width: cote, height: cote),
-                 CGRect(x: w - marge - cote, y: yBas, width: cote, height: cote),
-                 CGRect(x: marge, y: yBas, width: cote, height: cote)]
-        encombrements = coins.map { r in
-            let zone = r.insetBy(dx: -6, dy: -6)
-            var n = aEviter.reduce(0) { $0 + (zone.contains($1) ? 1 : 0) }
-            if let icone, r.insetBy(dx: -24, dy: -24).contains(icone) { n += 1000 }
-            return n
+/// Le défilement des photos : celle de devant glisse et tourne en s'effaçant, la suivante grandit en venant devant.
+private struct Defilement: ViewModifier {
+    var decalage: CGFloat
+    var rotation: Double
+    var echelle: CGFloat
+    var opacite: Double
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(rotation))
+            .scaleEffect(echelle)
+            .offset(x: decalage)
+            .opacity(opacite)
+    }
+}
+
+/// L'emplacement choisi pour les photos d'une étape (`cle` : l'étape ou la sous-étape), parmi ceux des côtés de la carte.
+private struct PlacePhotos: Equatable {
+    var cle: String
+    /// Les emplacements occupés, une photo chacun ; le premier est la place principale.
+    var indices: [Int]
+}
+
+/// La carte du parcours : les tracés, les trajets finis, les repères des étapes et des sous-étapes.
+/// Elle ne se redessine que si l'une de ces choses change (pas à chaque image de l'animation) : c'est ce qui rend la lecture fluide.
+private struct CarteDuParcours: View, Equatable {
+    let parcours: ParcoursJour
+    let version: Int
+    let finis: [Int]
+    /// Les arrêts dont les sous-étapes sont affichées.
+    let sousVisibles: [Int]
+    /// La sous-étape où l'on est : [arrêt, sous-étape], vide sinon.
+    let sousActive: [Int]
+    let couleur: Color
+    let couleurNuit: Color
+    let camera: MapCameraPosition
+    let nuit: Bool
+    let changerCamera: (MapCameraPosition) -> Void
+    let cameraBouge: (MKCoordinateRegion) -> Void
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.version == b.version && a.finis == b.finis && a.sousVisibles == b.sousVisibles && a.sousActive == b.sousActive
+            && a.camera == b.camera && a.nuit == b.nuit && a.couleur == b.couleur && a.couleurNuit == b.couleurNuit
+    }
+
+    var body: some View {
+        let p = parcours
+        let traces = Array(p.morceaux.enumerated()).filter { $0.element.trajet && $0.element.points.count > 1 }
+        Map(position: Binding(get: { camera }, set: changerCamera)) {
+            ForEach(traces, id: \.offset) { _, m in
+                MapPolyline(coordinates: m.points)
+                    .stroke(couleur.opacity(0.3), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round, dash: m.mode == .avion ? [7, 6] : []))
+            }
+            ForEach(sousVisibles, id: \.self) { i in
+                let sousTraces = p.morceaux.filter { $0.trajetSous && $0.arret == i && $0.points.count > 1 }
+                ForEach(Array(sousTraces.enumerated()), id: \.offset) { _, m in
+                    MapPolyline(coordinates: m.points)
+                        .stroke(couleur.opacity(0.35), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [2, 5]))
+                }
+            }
+            // Les trajets finis ; celui en cours est dessiné par-dessus la carte, avec l'icône : la carte n'a pas
+            // à refaire un tracé à chaque image.
+            ForEach(finis, id: \.self) { i in
+                MapPolyline(coordinates: p.morceaux[i].points)
+                    .stroke(couleur, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(p.arrets) { a in
+                Annotation(a.titre, coordinate: a.coordonnee) { repere(a) }
+            }
+            ForEach(Array(p.arrets.enumerated()), id: \.element.id) { i, a in
+                let visibles = sousVisibles.contains(i)
+                ForEach(Array(a.sous.enumerated()), id: \.element.id) { k, s in
+                    Annotation(s.titre, coordinate: s.coordonnee) {
+                        repereSous(s, visible: visibles, actif: sousActive == [i, k])
+                    }
+                    .annotationTitles(.hidden)
+                }
+            }
         }
+        .mapStyle(.standard(pointsOfInterest: .excludingAll))
+        .onMapCameraChange(frequency: .continuous) { cameraBouge($0.region) }
     }
 
-    /// Les `nombre` coins les plus libres.
-    func meilleurs(_ nombre: Int) -> [Int] {
-        guard nombre > 0 else { return [] }
-        return encombrements.indices.sorted { (encombrements[$0], $0) < (encombrements[$1], $1) }.prefix(nombre).map { $0 }
+    private func repere(_ a: ParcoursJour.Arret) -> some View {
+        Group {
+            if let rang = a.rang {
+                Text("\(rang)").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
+            } else {
+                Image(systemName: a.symbole).font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+            }
+        }
+        .frame(width: 24, height: 24)
+        .background(a.genre == .hotel ? couleurNuit : couleur, in: Circle())
+        .overlay(Circle().stroke(.white, lineWidth: 2))
+        .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }
 
-    /// Un coin choisi est couvert (par l'icône, ou franchement par le tracé) alors qu'un coin libre reste disponible.
-    func aDeplacer(_ choisis: [Int]) -> Bool {
-        guard choisis.allSatisfy({ $0 < encombrements.count }) else { return false }
-        let couvert = choisis.contains { encombrements[$0] >= 1000 || encombrements[$0] >= 12 }
-        let libre = encombrements.indices.contains { !choisis.contains($0) && encombrements[$0] == 0 }
-        return couvert && libre
+    private func repereSous(_ s: ParcoursJour.SousArret, visible: Bool, actif: Bool) -> some View {
+        VStack(spacing: 2) {
+            Text("\(s.rang)")
+                .font(.system(size: 10, weight: .bold)).foregroundStyle(couleur)
+                .frame(width: 20, height: 20)
+                .background(.white, in: Circle())
+                .overlay(Circle().stroke(couleur, lineWidth: 2))
+                .scaleEffect(actif ? 1.3 : 1)
+            Text(s.titre).font(.caption2.weight(.semibold)).lineLimit(1)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(.regularMaterial, in: Capsule())
+        }
+        .opacity(visible ? 1 : 0)
+        .scaleEffect(visible ? 1 : 0.2)
+        .animation(.spring(duration: 0.4), value: visible)
+        .animation(.spring(duration: 0.3), value: actif)
     }
 }
 
@@ -1396,147 +1778,53 @@ private extension Color {
     }
 }
 
-// MARK: - Cadre météo
+// MARK: - Météo animée
 
-/// Le ciel de l'heure : ses couleurs, la hauteur du soleil et le code météo (WMO).
+/// Le ciel de l'heure : ses couleurs, la hauteur du soleil, le temps qu'il fait (code WMO) et la température.
 struct EtatCiel: Equatable {
     var haut: Color
     var bas: Color
     var hauteur: Double
     var code: Int?
+    var temperature: Double?
+    var libelle: String?
 }
 
-/// Le pourtour de la carte : le même ciel que le fond des cartes de jour du Programme (`FondMeteo`), au temps de l'heure,
-/// assombri la nuit. Sans météo, la couleur du ciel selon le soleil.
-struct CadreMeteo: View {
-    let etat: EtatCiel
+
+/// Le ciel du bandeau du haut : le même fond que les cartes des jours (soleil, nuages, pluie, brouillard, neige),
+/// selon le temps de l'heure. Ne se redessine que si le temps change.
+private struct CielBandeau: View, Equatable {
     let jour: Date
+    let code: Int?
 
     var body: some View {
-        // De 0 (soleil levé) à 1 (nuit noire, soleil à 12° sous l'horizon).
-        let nuit = min(max(-etat.hauteur / 12, 0), 1)
-        ZStack {
-            if let code = etat.code {
-                FondMeteo(meteo: MeteoJour(date: jour, tMin: 0, tMax: 0, code: code))
-                    .id(code)
-                    .transition(.opacity)
-                Color(red: 0.02, green: 0.04, blue: 0.14).opacity(0.62 * nuit)
-            } else {
-                LinearGradient(colors: [etat.haut, etat.bas], startPoint: .top, endPoint: .bottom)
-            }
+        if let code {
+            FondMeteo(meteo: MeteoJour(date: jour, tMin: 0, tMax: 0, code: code))
+        } else {
+            LinearGradient(colors: [Color(red: 0.25, green: 0.50, blue: 0.84), Color(red: 0.40, green: 0.62, blue: 0.90)],
+                           startPoint: .top, endPoint: .bottom)
         }
-        .animation(.easeInOut(duration: 0.8), value: etat.code)
     }
 }
 
-// MARK: - Ciel
-
-/// Le bandeau du haut : le même fond météo que le cadre de la carte (assombri la nuit), la course du soleil
-/// entre son lever et son coucher réels au lieu où l'on est, et la météo heure par heure.
-private struct CielDuParcours: View {
-    let parcours: ParcoursJour
-    let temps: Double
-    let jour: Date
-    let zone: TimeZone
-    let meteo: [MeteoHeure]
-    /// Le même fond que le cadre autour de la carte.
-    let ciel: EtatCiel
-
+/// Des étoiles qui paraissent dans le bandeau à la nuit tombée (toujours les mêmes).
+private struct Etoiles: View {
     var body: some View {
-        let lieu = parcours.position(a: temps) ?? parcours.arrets.first?.coordonnee ?? CLLocationCoordinate2D()
-        let instant = ParcoursJour.instant(jour, temps, zone: zone)
-        let hauteur = Soleil.hauteur(instant, lieu)
-        let actuelle = MeteoHoraire.a(instant, dans: meteo)
-        let soleil = Soleil.leverCoucher(jour: jour, lieu, zone: zone)
-        GeometryReader { geo in
-            let w = geo.size.width, h = geo.size.height
-            let horizon = h * 0.74
-            let haut: CGFloat = 16
-            // Hauteur du soleil le long de la journée affichée, pour tracer sa course.
-            let echantillons: [(x: CGFloat, e: Double)] = (0...60).map { k in
-                let m = parcours.debut + (parcours.fin - parcours.debut) * Double(k) / 60
-                return (w * CGFloat(k) / 60, Soleil.hauteur(ParcoursJour.instant(jour, m, zone: zone), lieu))
+        Canvas { ctx, taille in
+            var etat: UInt64 = 0x9E37_79B9_7F4A_7C15
+            func hasard() -> Double {
+                etat = etat &* 6364136223846793005 &+ 1442695040888963407
+                return Double((etat >> 33) & 0xFFFFFF) / Double(0xFFFFFF)
             }
-            let maxi = max(echantillons.map(\.e).max() ?? 10, 10)
-            let y: (Double) -> CGFloat = { e in horizon - CGFloat(e / maxi) * (horizon - haut) }
-            let x: (Double) -> CGFloat = { m in w * CGFloat((m - parcours.debut) / max(parcours.fin - parcours.debut, 1)) }
-            ZStack(alignment: .topLeading) {
-                CadreMeteo(etat: ciel, jour: jour)
-                // Étoiles, la nuit.
-                Canvas { ctx, taille in
-                    var hasard = UInt64(42)
-                    for _ in 0..<28 {
-                        hasard = hasard &* 6364136223846793005 &+ 1442695040888963407
-                        let px = Double((hasard >> 33) % 1000) / 1000 * taille.width
-                        hasard = hasard &* 6364136223846793005 &+ 1442695040888963407
-                        let py = Double((hasard >> 33) % 1000) / 1000 * taille.height * 0.65
-                        ctx.fill(Path(ellipseIn: CGRect(x: px, y: py, width: 1.6, height: 1.6)), with: .color(.white.opacity(0.8)))
-                    }
-                }
-                .opacity(min(max((-hauteur - 4) / 8, 0), 1))
-                // La course du soleil et l'horizon.
-                Path { p in
-                    for (k, s) in echantillons.enumerated() {
-                        let pt = CGPoint(x: s.x, y: min(y(s.e), h + 20))
-                        if k == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
-                    }
-                }
-                .stroke(.white.opacity(0.35), style: StrokeStyle(lineWidth: 1.2, dash: [3, 4]))
-                Rectangle().fill(.white.opacity(0.3)).frame(height: 1).offset(y: horizon)
-                // Le sol, qui cache le soleil couché.
-                LinearGradient(colors: [.black.opacity(0.28), .black.opacity(0.42)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: h - horizon).offset(y: horizon)
-                // Lever et coucher, posés sur l'horizon.
-                if let soleil {
-                    let lever = minutes(soleil.lever), coucher = minutes(soleil.coucher)
-                    ForEach([(lever, "sunrise.fill"), (coucher, "sunset.fill")], id: \.1) { m, symbole in
-                        if m >= parcours.debut, m <= parcours.fin {
-                            Label(ParcoursJourView.heure(m), systemImage: symbole)
-                                .font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.9))
-                                .labelStyle(.titleAndIcon)
-                                .fixedSize()
-                                .position(x: min(max(x(m), 34), w - 34), y: horizon + (h - horizon) / 2)
-                        }
-                    }
-                }
-                // Le soleil (ou la lune).
-                let sx = x(temps)
-                if hauteur > -3 {
-                    Circle()
-                        .fill(RadialGradient(colors: [Color(red: 1, green: 0.95, blue: 0.7), Color(red: 1, green: 0.78, blue: 0.3)], center: .center, startRadius: 1, endRadius: 11))
-                        .frame(width: 22, height: 22)
-                        .shadow(color: .yellow.opacity(0.8), radius: 10)
-                        .opacity((actuelle?.gris ?? 0) > 0.5 ? 0.6 : 1)
-                        .position(x: sx, y: y(hauteur))
-                } else {
-                    Image(systemName: "moon.fill").font(.system(size: 16)).foregroundStyle(.white.opacity(0.9))
-                        .position(x: sx, y: haut + 14)
-                }
-                // Le temps qu'il fait.
-                HStack(spacing: 6) {
-                    Spacer()
-                    if let actuelle {
-                        Image(systemName: actuelle.symbole).symbolRenderingMode(.multicolor)
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(actuelle.temperature.isNaN ? actuelle.libelle : "\(Int(actuelle.temperature.rounded()))° · \(actuelle.libelle)")
-                            .contentTransition(.opacity)
-                    }
-                }
-                .font(.caption.weight(.semibold)).foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.3), radius: 2)
-                .padding(.horizontal, 10)
-                .offset(y: horizon - 22)
-                .animation(.easeInOut(duration: 0.4), value: actuelle?.code)
+            let n = Int(taille.width * taille.height / 900)
+            for _ in 0..<n {
+                let r = 0.5 + hasard() * 1.1
+                let x = hasard() * taille.width, y = hasard() * taille.height
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
+                         with: .color(.white.opacity(0.35 + hasard() * 0.55)))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.25)))
-        .shadow(color: .black.opacity(0.2), radius: 6, y: 3)
-        .animation(.easeInOut(duration: 0.3), value: actuelle?.code)
-    }
-
-    /// Minutes depuis minuit (heure locale du jour) d'un instant.
-    private func minutes(_ date: Date) -> Double {
-        date.timeIntervalSince(ParcoursJour.instant(jour, 0, zone: zone)) / 60
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
